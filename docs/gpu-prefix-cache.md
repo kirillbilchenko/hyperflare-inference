@@ -229,12 +229,21 @@ readmission unchanged; duplicate publication retains maximum role,
 `prefill_ns`, and epoch before retirement refresh.
 
 Removable victims are unpinned leaves and single-child ancestors with no direct
-request pin. Under page pressure (`need_pages > 0`, for both non-aliased and
-snapshot-aliased caches), the allocator prefers checkpoints releasing usable KV
-pages (leaf tail pages or unblocked snapshot-backing pages) over zero-page
-compactions or blocked rows, ordering within each group by optional-capture
-protected-budget preference (`spends_protected_budget`) and GDSF priority using
-exact freeable snapshot-page counts. When free KV pages suffice and only a
+request pin. For mandatory writable KV allocation, a shared snapshot page
+becomes reusable only after its last owner releases it. If all owners of a
+shared page can retire immediately, Helios compares their combined cost with
+the cost of reclaiming private pages. Each owner contributes its one-page
+GDSF priority. A role-preserving compaction costs zero unless the group also
+removes its heir. Each group gets credit for its members' writable leaf tails,
+exclusive backing and shared intervals with exactly those owners. The divisor
+is the smaller of this page count and the outstanding page deficit. Ties
+favor fewer owners, then individual priority, retention rank and checkpoint
+ID. The allocator retires one member and reevaluates the deficit. It never
+reserves the rest of the group.
+
+Without a complete group, or when quoting optional captures, the allocator
+prefers victims with writable leaf tails or unblocked backing, then applies
+protected-budget preference and GDSF priority. When free KV pages suffice and only a
 non-conflicting snapshot row is needed, GDSF priority runs directly so
 cost-zero interior compactions and lowest-density victims reclaim without
 displacing hotter high-cost prefixes. Two-tier online VMM device-to-host

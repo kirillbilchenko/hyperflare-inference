@@ -455,6 +455,11 @@ impl PrefixCheckpointCache {
         role_preserving: bool,
         freeable_snapshot_pages: Option<usize>,
     ) -> u128 {
+        let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
+        self.priority_for_pages(node, role_preserving, freed)
+    }
+
+    fn priority_for_pages(&self, node: &Checkpoint, role_preserving: bool, freed: u128) -> u128 {
         let miss = self.miss_cost_ns(node, role_preserving);
         if miss == 0 {
             return 0;
@@ -464,7 +469,6 @@ impl PrefixCheckpointCache {
         } else {
             1
         };
-        let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
         let density = u128::from(miss).saturating_mul(mult) / freed;
         node.clock_base_l.saturating_add(density)
     }
@@ -1174,6 +1178,14 @@ impl PrefixCheckpointCache {
                     .only_child
                     .and_then(|child_id| self.nodes.get(&child_id))
                     .is_some_and(|child| child.role >= node.role))
+    }
+
+    /// Expose the cost before page amortization so shared backing can be
+    /// credited once across all owners. Compaction preserves a parent's work
+    /// only while its heir survives.
+    pub(crate) fn ready_page_owners(&self) -> impl Iterator<Item = (&Checkpoint, u128, bool)> {
+        self.eligible_eviction_candidates(None, true, None, true)
+            .map(|(node, _, preserves)| (node, self.priority_for_pages(node, false, 1), preserves))
     }
 
     fn eligible_eviction_candidates(

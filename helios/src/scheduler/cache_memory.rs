@@ -652,6 +652,119 @@ fn freeable_snapshot_pages_for(
         })
 }
 
+/// Compare immediately reclaimable pages with complete groups of alias owners.
+/// The caller commits one retirement and rechecks the remaining demand.
+fn shared_page_victim(
+    cache: &PrefixCheckpointCache,
+    spans: &[std::ops::Range<u32>],
+    refs: &[u32],
+    limit: u32,
+    need: usize,
+) -> Option<CheckpointId> {
+    debug_assert!(need > 0);
+    let mut best = None;
+    type Owner = (u128, RetentionRank, CheckpointId);
+    let mut consider = |charge: u128, pages: usize, owners: usize, first: Owner| {
+        let useful = pages.min(need) as u128;
+        if useful > 0 {
+            // Compare exact ratios for up to u32::MAX physical pages without
+            // multiplying a potentially inflated priority by the page count.
+            let fraction = ((charge % useful) << 64) / useful;
+            let key = (charge / useful, fraction, owners, first);
+            if best.is_none_or(|old| key < old) {
+                best = Some(key);
+            }
+        }
+    };
+    let mut edges = Vec::new();
+    for (node, charge, preserves) in cache.ready_page_owners() {
+        let span = spans.get(node.snapshot().0 as usize)?;
+        let start = span.start.min(limit);
+        let end = span.end.min(limit);
+        let base = if preserves { 0 } else { charge };
+        let order = (base, node.retention_rank(), node.id());
+        // Unique backing and writable leaf tails can be released independently.
+        // Ancestor tails move to the heir on compaction.
+        let tail = if node.child_count() == 0 {
+            node.tail_pages().iter().filter(|p| p.0 < limit).count()
+        } else {
+            0
+        };
+        let unique = refs[start as usize..end as usize]
+            .iter()
+            .filter(|&&n| n == 1)
+            .count();
+        let direct = tail + unique;
+        consider(base, direct, 1, order);
+        if start >= end {
+            continue;
+        }
+        edges.push((start, true, Some((order, start)), base, direct));
+        edges.push((end, false, Some((order, start)), base, direct));
+        if preserves {
+            // If the group includes the heir, its parent's work is also lost.
+            let child = cache.checkpoint(node.only_child()?).ok()?;
+            let other = spans.get(child.snapshot().0 as usize)?;
+            let a = start.max(other.start);
+            let b = end.min(other.end);
+            if a < b {
+                edges.push((a, true, None, charge, 0));
+                edges.push((b, false, None, charge, 0));
+            }
+        }
+    }
+    edges.sort_unstable();
+    let mut active = BTreeSet::new();
+    let mut starts = BTreeSet::new();
+    let mut shared_by_group = BTreeMap::<(u32, usize), usize>::new();
+    let (mut cost, mut immediate) = (0u128, 0usize);
+    let mut next = edges.into_iter().peekable();
+    while let Some((start, enter, owner, price, pages)) = next.next() {
+        if enter {
+            if let Some((key, begin)) = owner {
+                active.insert(key);
+                starts.insert((begin, key.2));
+            }
+            cost = cost.checked_add(price)?;
+            immediate += pages;
+        } else {
+            if let Some((key, begin)) = owner {
+                active.remove(&key);
+                starts.remove(&(begin, key.2));
+            }
+            cost -= price;
+            immediate -= pages;
+        }
+        let Some(&(end, ..)) = next.peek() else {
+            break;
+        };
+        if start == end || active.len() < 2 {
+            continue;
+        }
+        // Ineligible owners can start or end inside this interval.
+        let shared = refs[start as usize..end as usize]
+            .iter()
+            .filter(|&&n| n as usize == active.len())
+            .count();
+        if shared != 0 {
+            // A nested span can split a group into several intervals. The
+            // latest start and owner count identify the group exactly. Of
+            // the spans covering that start, only departures can change
+            // membership while that start remains the latest. This keeps
+            // scratch linear even for deeply nested spans.
+            let key = (starts.last()?.0, active.len());
+            let total = shared_by_group.entry(key).or_default();
+            *total += shared;
+            consider(cost, immediate + *total, active.len(), *active.first()?);
+        }
+    }
+    // Keep ordinary GDSF ordering if no shared page has a complete group.
+    if shared_by_group.is_empty() {
+        return None;
+    }
+    best.map(|(_, _, _, (_, _, id))| id)
+}
+
 /// Under page pressure, prefer victims that can release at least one usable KV page
 /// (leaf tail pages, or snapshot-backing pages not held by any non-evictable owner)
 /// over rows whose entire backing span is blocked by non-evictable owners. Among
@@ -1398,22 +1511,31 @@ impl RequestScheduler {
         let writable_page_limit = self.writable_page_limit() as u32;
         let freeable_prefix =
             has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
-        let Some((id, _)) = self.cache.eviction_candidate_with_priority(
-            None,
-            false,
-            None,
-            |node, role_preserving, spends_protected_budget| {
-                page_pressure_victim_priority(
-                    &self.cache,
-                    &self.snapshot_pages,
-                    freeable_prefix,
-                    writable_page_limit,
-                    node,
-                    role_preserving,
-                    spends_protected_budget,
-                )
-            },
-        ) else {
+        let grouped = shared_page_victim(
+            &self.cache,
+            &self.snapshot_pages,
+            &self.page_snapshot_refs,
+            writable_page_limit,
+            need_pages,
+        );
+        let Some(id) = grouped.or_else(|| {
+            self.cache.eviction_candidate_with_priority(
+                None,
+                false,
+                None,
+                |node, role_preserving, spends_protected_budget| {
+                    page_pressure_victim_priority(
+                        &self.cache,
+                        &self.snapshot_pages,
+                        freeable_prefix,
+                        writable_page_limit,
+                        node,
+                        role_preserving,
+                        spends_protected_budget,
+                    )
+                },
+            ).map(|(id, _)| id)
+        }) else {
             return EvictionReport::default();
         };
         let freeable_snap = self.cache.checkpoint(id).ok().map(|node| {
@@ -3079,6 +3201,71 @@ mod tests {
         assert_eq!(second.retired[0].checkpoint, old_leaf);
         assert!(s.cache.checkpoint(same_epoch_leaf).is_ok());
         s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_charges_all_owners_before_crediting_shared_pages() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 16, 3);
+        // Both older endpoints cover four pages, but neither can release a
+        // page alone. The newer endpoint can satisfy the deficit on its own.
+        s.share_snapshot_pages(&[8..12, 8..12, 12..14]).unwrap();
+        let ids = [0, 1, 2].map(|i| {
+            let snapshot = SnapshotId(i);
+            s.reserve_snapshot_id(snapshot);
+            publish_at(
+                &mut s,
+                &history_fill(i + 1, 32),
+                None,
+                32,
+                Vec::new(),
+                snapshot,
+                RetentionRole::Endpoint,
+                u64::from(i + 1),
+            )
+        });
+        let held = std::mem::take(&mut s.free_pages);
+        let report = s.evict_for_pressure(2, 0, true);
+        assert_eq!(report.retired.len(), 1);
+        assert_eq!(report.retired[0].checkpoint, ids[2]);
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+        assert_eq!(s.free_page_count(), 2);
+        assert!(s.cache.checkpoint(ids[0]).is_ok());
+        assert!(s.cache.checkpoint(ids[1]).is_ok());
+        s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn page_pressure_combines_shared_pages_around_a_nested_owner() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 20, 4);
+        s.share_snapshot_pages(&[8..14, 8..14, 10..12, 14..17]).unwrap();
+        let ids = [0, 1, 2, 3].map(|i| {
+            let snapshot = SnapshotId(i);
+            s.reserve_snapshot_id(snapshot);
+            let tokens = [24, 24, 24, 48][i as usize];
+            publish_at(
+                &mut s,
+                &history_fill(i + 1, tokens),
+                None,
+                tokens as u64,
+                Vec::new(),
+                snapshot,
+                RetentionRole::Endpoint,
+                u64::from(i + 1),
+            )
+        });
+        s.cache.pin(ids[2]).unwrap();
+        // The pair and the singleton cost the same. Only the pair covers
+        // four pages, split across the two sides of the pinned owner's span.
+        let goal = s.free_page_count() + 4;
+        s.ensure_resources(goal, 0).unwrap();
+        assert_eq!(s.free_page_count(), goal);
+        assert!(s.cache.checkpoint(ids[0]).is_err());
+        assert!(s.cache.checkpoint(ids[1]).is_err());
+        assert!(s.cache.checkpoint(ids[2]).is_ok());
+        assert!(s.cache.checkpoint(ids[3]).is_ok());
     }
 
     #[test]
